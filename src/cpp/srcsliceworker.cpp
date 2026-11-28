@@ -191,6 +191,10 @@ std::string SrcSliceOperations::ExtractName(const std::string& elementName) {
 std::string SrcSliceOperations::GetTypeDetails(const DeclInfo& localVar, bool& isPointer, bool& isReference, bool& isArray) {
     std::string t;
 
+    if (!localVar->type) {
+        return "";
+    };
+
     // Extract just the Data-Type name without extra data
     for (const auto& typeEntry : localVar->type->types) {
         if(typeEntry.second.GetElement() == srcDispatch::TypeData::POINTER) {
@@ -1365,7 +1369,7 @@ void SrcSliceOperations::ParseExpr(Blob& data, const SliceCtx& sctx, const std::
             std::shared_ptr<srcDispatch::CallData> callData = std::any_cast<std::shared_ptr<srcDispatch::CallData>>(exprElem.GetElement());
 
             if (!callData->name) {
-                std::cerr << "[-] Call Name does not exist!\n";
+                if (data.verboseMode) std::cerr << "[-] Call Name does not exist!\n";
                 continue;
             }
 
