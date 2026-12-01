@@ -52,7 +52,7 @@ SrcSliceHandler::SrcSliceHandler(const CliInfo& info) {
     
     if (progressMode) {
         // Save original buffers and Redirect cout and cerr
-        IdleBar idlebar;
+        idlebar = new IdleBar();
         std::cout << "[Slicing Started]" << "\n";
 
         auto start = std::chrono::steady_clock::now();
@@ -65,17 +65,19 @@ SrcSliceHandler::SrcSliceHandler(const CliInfo& info) {
         if (t.joinable()) t.join();
 
         // Restore original buffers
-        idlebar.Finish("[srcSAXController Parse]");
+        if (idlebar != nullptr) idlebar->Finish("[srcSAXController Parse]");
 
-        idlebar.Reset();
+        if (idlebar != nullptr) idlebar->Reset();
         Stage2();
-        idlebar.Finish("[Stage-2]");
+        if (idlebar != nullptr) idlebar->Finish("[Stage-2]");
 
-        idlebar.Reset();
+        if (idlebar != nullptr) idlebar->Reset();
         Stage3();
-        idlebar.Finish("[Stage-3]");
+        if (idlebar != nullptr) idlebar->Finish("[Stage-3]");
         
         std::cout << "[Slicing Finished]" << "\n";
+
+        if (idlebar != nullptr) delete idlebar;
         
         auto end = std::chrono::steady_clock::now();
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
@@ -222,17 +224,6 @@ void SrcSliceHandler::replaceWorker(SrcSliceWorker** worker) {
     // to allow responsibility delegation
     // lock_gaurds cannot be moved nor copied!!!
     std::unique_lock<std::mutex> lock(backlogMutex);
-
-    // if (!backlog.empty()) {
-    //     if (backlog.front() != nullptr) {
-    //         // start worker
-    //         *worker = backlog.front();
-    //         (*worker)->Start();
-    //     }
-
-    //     // remove from backlog
-    //     backlog.pop();
-    // }
 
     // wait for the backlogCv.notify_one() in Notify to ping
     // this wait to continue execution to avoid race-conditions
@@ -460,6 +451,8 @@ void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profil
 void SrcSliceHandler::ToJSON(std::ostream& out, bool strip_hash) const {
     bool firstWrite = true;
 
+    ProgressBar* prog = (progressMode) ? new ProgressBar(profileMap.size()) : nullptr;
+
     // start of JSON obj
     out << "{\n";
 
@@ -481,10 +474,17 @@ void SrcSliceHandler::ToJSON(std::ostream& out, bool strip_hash) const {
             WriteProfile(out, slice);
             out << "}";
         }
+
+        if (prog != nullptr) prog->Increment();
     }
 
     // end of JSON obj
     out << "\n}";
+    
+    if (prog != nullptr) {
+        prog->Finish();
+        delete prog;
+    }
 }
 
 
@@ -692,26 +692,40 @@ void SrcSliceHandler::Stage3() {
 
 void SrcSliceHandler::ComputeInterprocedural() {
     for (int i = 0; i < iterations; ++i) {
-        if (progressMode || verboseMode) 
+        if (progressMode || verboseMode) {
             std::cout << "[!] Interprocedural-Iteration: " << i+1 << "/" << iterations << "\n";
 
-        auto start = std::chrono::steady_clock::now();
-        
-        for (auto& [name, profiles] : profileMap) {
-            for (auto& sp : profiles) {
-                // ensure the resolve calls on
-                // other iterations does not
-                // instant-return
-                if (i > 0) sp.visited = false;
-                ResolveCalls(sp);
+            if (idlebar != nullptr) idlebar->AttachProgression(profileMap.size());
+
+            auto start = std::chrono::steady_clock::now();
+            
+            for (auto& [name, profiles] : profileMap) {
+                for (auto& sp : profiles) {
+                    // ensure the resolve calls on
+                    // other iterations does not
+                    // instant-return
+                    if (i > 0) sp.visited = false;
+                    ResolveCalls(sp);
+                }
+
+                if (idlebar != nullptr) idlebar->IncrementProgress();
+            }
+
+            if (idlebar != nullptr) idlebar->DetachProgression();
+
+            auto end = std::chrono::steady_clock::now();
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+            elapsed_ms /= 1000;
+            elapsed_ms /= 60;
+            std::cout << " |___ Time Elapsed: " << elapsed_ms << " min\n";
+        } else {
+            for (auto& [name, profiles] : profileMap) {
+                for (auto& sp : profiles) {
+                    if (i > 0) sp.visited = false;
+                    ResolveCalls(sp);
+                }
             }
         }
-
-        auto end = std::chrono::steady_clock::now();
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-        elapsed_ms /= 1000;
-        elapsed_ms /= 60;
-        std::cout << " |___ Time Elapsed: " << elapsed_ms << " min\n";
     }
 }
 

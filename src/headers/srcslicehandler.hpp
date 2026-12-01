@@ -146,6 +146,7 @@ private:
     bool progressMode = false;
     bool expandAliases = false;
 
+    IdleBar* idlebar = nullptr;
     int iterations = 1;
 
     std::mutex backlogMutex;
