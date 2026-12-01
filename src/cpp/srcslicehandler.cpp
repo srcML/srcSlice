@@ -282,12 +282,70 @@ void SrcSliceHandler::ManageThreads() {
 
 
 void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profile) const {
+    // create temp local copies of uses, defs, dvars, aliases, and ctrlEdges
+    // that are later streamed to a ostream ref and deallocated afterwards
+    std::set<SlicePosition>                             tmp_definitions = profile.definitions;
+    std::set<SlicePosition>                             tmp_uses = profile.uses;
+    std::set<std::pair<std::string, SlicePosition>>     tmp_dvars = profile.dvars;
+    std::set<std::pair<std::string, SlicePosition>>     tmp_aliases = profile.aliases;
+    std::set<std::pair<SlicePosition, SlicePosition>>   tmp_controlEdges = profile.controlEdges;
+
+    // iterate over calls and perform unions into our tmps
+    for (auto& cfunc : profile.cfunctions) {
+        auto& callBlob = callsMap.at(cfunc.callKey);
+        for (auto& param : callBlob.paramSlices) {
+            if (!param.has_value()) continue;
+            auto argSliceItr = param.value();
+            
+            if (!argSliceItr->isReference && !argSliceItr->isPointer) {
+                // pass by value
+                tmp_uses.insert(
+                    argSliceItr->definitions.begin(),
+                    argSliceItr->definitions.end());
+            } else {
+                // pass by reference
+                tmp_definitions.insert(
+                    argSliceItr->definitions.begin(),
+                    argSliceItr->definitions.end());
+            }
+
+            // ensure we do not remove the initial decl from a slices definitions set
+            if (profile.declPosition != argSliceItr->declPosition) {
+                // Parameter initial declaration def line is considered a use towards the argument
+                tmp_definitions.erase(argSliceItr->declPosition);
+            }
+            tmp_uses.insert(argSliceItr->declPosition);
+
+            tmp_uses.insert(
+                argSliceItr->uses.begin(),
+                argSliceItr->uses.end());
+
+            // ensure dependencies and aliases are within local-scope
+            if (profile.function == argSliceItr->function) {
+                tmp_aliases.insert(
+                    argSliceItr->aliases.begin(),
+                    argSliceItr->aliases.end()
+                );
+                tmp_dvars.insert(
+                    argSliceItr->dvars.begin(),
+                    argSliceItr->dvars.end()
+                );
+            }
+
+            // move the control edges over
+            tmp_controlEdges.insert(
+                argSliceItr->controlEdges.begin(),
+                argSliceItr->controlEdges.end()
+            );
+        }
+    }
+
     out << "    \"file\":\"" << profile.file << "\"," << "\n";
     out << "    \"language\":\"" << profile.language << "\"," << "\n";
     
     out << "    \"namespace\":[";
     bool first = true;
-    for (auto nameSpace : profile.containingNameSpaces) {
+    for (auto& nameSpace : profile.containingNameSpaces) {
         if (!first) {
             out << ",";
         }
@@ -305,7 +363,7 @@ void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profil
 
     out << "    \"dependence\":[";
     first = true;
-    for (auto dvar : profile.dvars) {
+    for (auto& dvar : tmp_dvars) {
         if (!first) {
             out << ",";
         }
@@ -313,10 +371,11 @@ void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profil
         first = false;
     }
     out << "]," << "\n";
+    tmp_dvars.clear();
 
     out << "    \"aliases\":[";
     first = true;
-    for (auto alias : profile.aliases) {
+    for (auto& alias : tmp_aliases) {
         if (!first) {
             out << ",";
         }
@@ -324,10 +383,11 @@ void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profil
         first = false;
     }
     out << "]," << "\n";
+    tmp_aliases.clear();
 
     out << "    \"calls\":[";
     first = true;
-    for (auto cfunc : profile.cfunctions) {
+    for (auto& cfunc : profile.cfunctions) {
         if (!first) {
             out << ",";
         }
@@ -354,7 +414,7 @@ void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profil
     // "use": [ { "start": "2:10", "end": "2:17" }, ... ]
     out << "    \"use\":[";
     first = true;
-    for (auto use : profile.uses) {
+    for (auto& use : tmp_uses) {
         if (!first) {
             out << ",";
         }
@@ -362,24 +422,26 @@ void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profil
         first = false;
     }
     out << "]," << "\n";
+    tmp_uses.clear();
 
     // "definition": [ { "start": "2:10", "end": "2:17" }, ... ]
     out << "    \"definition\":[";
     first = true;
-    for (auto def : profile.definitions) {
+    for (auto& def : tmp_definitions) {
         if (!first) {
             out << ",";
         }
         out << def.StartToString();
         first = false;
     }
+    tmp_definitions.clear();
 
     if (profile.showControlEdges) {
         out << "]," << "\n";
 
         out << "    \"controlEdges\":[";
         first = true;
-        for (auto edge : profile.controlEdges) {
+        for (auto& edge : tmp_controlEdges) {
             if (!first) {
                 out << ",";
             }
@@ -388,6 +450,8 @@ void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profil
             first = false;
         }
         out << "]" << "\n";
+
+        tmp_controlEdges.clear();
     } else {
         out << "]" << "\n";
     }
@@ -630,6 +694,8 @@ void SrcSliceHandler::ComputeInterprocedural() {
     for (int i = 0; i < iterations; ++i) {
         if (progressMode || verboseMode) 
             std::cout << "[!] Interprocedural-Iteration: " << i+1 << "/" << iterations << "\n";
+
+        auto start = std::chrono::steady_clock::now();
         
         for (auto& [name, profiles] : profileMap) {
             for (auto& sp : profiles) {
@@ -640,52 +706,13 @@ void SrcSliceHandler::ComputeInterprocedural() {
                 ResolveCalls(sp);
             }
         }
+
+        auto end = std::chrono::steady_clock::now();
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+        elapsed_ms /= 1000;
+        elapsed_ms /= 60;
+        std::cout << " |___ Time Elapsed: " << elapsed_ms << " min\n";
     }
-}
-
-void SrcSliceHandler::InheritProfile(SliceProfile& sp, std::vector<SliceProfile>::iterator argSliceItr) {
-    // sp unions slice data from the argSliceItr because
-    // sp is passed into some method and resolves to argSliceItr
-
-    if (!argSliceItr->isReference && !argSliceItr->isPointer) {
-        // pass by value
-        sp.uses.insert(
-            argSliceItr->definitions.begin(),
-            argSliceItr->definitions.end());
-    } else {
-        // pass by reference
-        sp.definitions.insert(
-            argSliceItr->definitions.begin(),
-            argSliceItr->definitions.end());
-    }
-
-    // ensure we do not remove the initial decl from a slices definitions set
-    if (sp.declPosition != argSliceItr->declPosition) {
-        // Parameter initial declaration def line is considered a use towards the argument
-        sp.definitions.erase(argSliceItr->declPosition);
-    }
-    sp.uses.insert(argSliceItr->declPosition);
-
-    sp.uses.insert(
-        argSliceItr->uses.begin(),
-        argSliceItr->uses.end());
-
-    // ensure dependencies and aliases are within local-scope
-    if (sp.function == argSliceItr->function) {
-        sp.aliases.insert(
-            argSliceItr->aliases.begin(),
-            argSliceItr->aliases.end()
-        );
-        sp.dvars.insert(
-            argSliceItr->dvars.begin(),
-            argSliceItr->dvars.end()
-        );
-    }
-
-    // move the control edges over
-    sp.controlEdges.insert(
-        argSliceItr->controlEdges.begin(),
-        argSliceItr->controlEdges.end());
 }
 
 void SrcSliceHandler::ResolveCalls(SliceProfile &sp) {
@@ -777,8 +804,6 @@ void SrcSliceHandler::ResolveCalls(SliceProfile &sp) {
             }
 
             auto argSliceItr = paramSlice.value();
-
-            InheritProfile(sp, argSliceItr);
 
             // after iterating all cfuncs we move over
             // cfunc data from these complement profiles

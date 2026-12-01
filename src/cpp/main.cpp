@@ -98,6 +98,7 @@ int main(int argc, char **argv)
             // write to stdout
             srcSliceHandler.ToJSON(std::cout);
         }
+        return 0;
     } catch (const std::exception& e) {
         std::cout << "\033[31m" << e.what() << "\033[0m" << std::endl;
         return 3;

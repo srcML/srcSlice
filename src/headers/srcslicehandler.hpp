@@ -108,8 +108,6 @@ private:
     // if a profile with alias(s) is used in function calls
     void ComputeAliasInterprocedural();
     void ComputeInterprocedural();
-
-    void InheritProfile(SliceProfile& sp, std::vector<SliceProfile>::iterator argSliceItr);
     
     void Stage2();
     void Stage3();
