@@ -163,7 +163,6 @@ void ProgressBar::Finish() {
     std::cerr.rdbuf(oldCerrBuf);
 
     FlushPending();
-    std::cout << "[+] Finished!" << std::endl;
 };
 
 void ProgressBar::Increment() {

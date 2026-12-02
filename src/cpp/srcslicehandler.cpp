@@ -544,9 +544,34 @@ void SrcSliceHandler::Stage2() {
 
     /** Merge Fragement Slices + Update as many undefined calls as possible */
 
-    for (auto& [name, profiles] : profileMap) {
-        mergeFragments(profiles);
-    }
+    std::thread t1([this] {
+        // thread body (main)
+        std::vector<std::thread> pool;
+        pool.reserve(threadCount);
+
+        for (int i = 0; i < threadCount; ++i) {
+            pool.emplace_back([this, i] {
+                // thread body (main)
+                size_t GAP = (profileMap.size() / threadCount);
+                size_t idx = i * GAP;
+
+                // perform bounds check to prevent exceeding passed end()
+                auto itr = std::ranges::next(profileMap.begin(), idx, profileMap.end());
+                if (itr == profileMap.end()) return;
+
+                for (
+                    size_t j = 0;
+                    (i != threadCount - 1) ? j < GAP : itr != profileMap.end();
+                ) {
+                    mergeFragments(itr->second);
+
+                    ++itr;
+                    ++j;
+                }
+            });
+        }
+        for (auto& job : pool) job.join();
+    });
 
     /*
         There will only be one blob per key in the map
@@ -556,15 +581,43 @@ void SrcSliceHandler::Stage2() {
         resolveCalls will append resolved CallBlobs into
         that vector which is later printed by the handler.
     */
-    for (auto& entry : callsMap) {
-        if (!entry.second.calls.front().funcPos.HasDefinition()) {
-            UpdateCalls(entry.second.calls);
+    
+    std::thread t2([this] {
+        // thread body (main)
+        std::vector<std::thread> pool;
+        pool.reserve(threadCount);
+
+        for (int i = 0; i < threadCount; ++i) {
+            pool.emplace_back([this, i] {
+                // thread body (main)
+                size_t GAP = (callsMap.size() / threadCount);
+                size_t idx = i * GAP;
+
+                // perform bounds check to prevent exceeding passed end()
+                auto itr = std::ranges::next(callsMap.begin(), idx, callsMap.end());
+                if (itr == callsMap.end()) return;
+
+                for (
+                    size_t j = 0;
+                    (i != threadCount - 1) ? j < GAP : itr != callsMap.end();
+                ) {
+                    if (!itr->second.calls.front().funcPos.HasDefinition()) {
+                        UpdateCalls(itr->second.calls);
+                    }
+                    
+                    // for overloaded situations the number of Slice profile iterators
+                    // will match the size of the number of calls
+                    itr->second.paramSlices.resize(itr->second.calls.size());
+
+                    ++itr;
+                    ++j;
+                }
+            });
         }
-        
-        // for overloaded situations the number of Slice profile iterators
-        // will match the size of the number of calls
-        entry.second.paramSlices.resize(entry.second.calls.size());
-    }
+        for (auto& job : pool) job.join();
+    });
+
+    t1.join(); t2.join();
 
     if (verboseMode || progressMode) std::cout << "[*] Finished Stage-2" << "\n";
 }
