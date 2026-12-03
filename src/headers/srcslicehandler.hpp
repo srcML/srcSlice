@@ -81,16 +81,14 @@ public:
     ~SrcSliceHandler();
 
     // Use information from cli (main.cpp)
-    SrcSliceHandler(const CliInfo& info);
+    SrcSliceHandler(const CliInfo& info, std::ostream& out);
 
     // Use string srcml buffer ctor of srcSAXController
-    SrcSliceHandler(std::string& sourceCodeStr, const TestArg& info);
+    SrcSliceHandler(std::string& sourceCodeStr, const TestArg& info, std::ostream& out);
 
     void Notify(const srcDispatch::PolicyDispatcher *policy, const srcDispatch::srcSAXEventContext &ctx) override;
 
     void NotifyWrite(const srcDispatch::PolicyDispatcher *policy [[maybe_unused]], srcDispatch::srcSAXEventContext &ctx [[maybe_unused]]) {};
-
-    void ToJSON(std::ostream& out, bool strip_hash = false) const;
 
 private:
     /*
@@ -160,6 +158,14 @@ private:
     std::unordered_map<std::string, std::vector<std::string>> fileDependencyTable;
 
     SliceCtx sctx;
+    std::ostream* OSTREAM;
+
+    bool strip_hash;
+    std::atomic_bool interproceduralFinished{false};
+    std::atomic_bool prepend_comma{false};
+    std::mutex ioQueueMutex;
+    std::condition_variable ioCv;
+    std::queue<SliceProfile*> readySlices;
 };
 
 #endif

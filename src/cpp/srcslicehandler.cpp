@@ -32,12 +32,15 @@ int CPUCount() {
 #endif
 }
 
-SrcSliceHandler::SrcSliceHandler(const CliInfo& info) {
+SrcSliceHandler::SrcSliceHandler(const CliInfo& info, std::ostream& out) {
     verboseMode = info.verboseMode;
     progressMode = info.progressMode;
     calculateControlEdges = info.calculateControlEdges;
     iterations = info.iterations;
     expandAliases = info.expandAliases;
+    strip_hash = false;
+
+    OSTREAM = &out;
 
     // if an invalid number is passed default to 1 thread
     threadCount = (info.threadCount > 0) ? info.threadCount : 1;
@@ -99,12 +102,19 @@ SrcSliceHandler::SrcSliceHandler(const CliInfo& info) {
 }
 
 // Use string srcml buffer ctor of srcSAXController
-SrcSliceHandler::SrcSliceHandler(std::string& sourceCodeStr, const TestArg& info): verboseMode(false) {
+SrcSliceHandler::SrcSliceHandler(
+    std::string& sourceCodeStr,
+    const TestArg& info,
+    std::ostream& out
+): verboseMode(false) {
     calculateControlEdges = info.calculateControlEdges;
     expandAliases = info.expandAliases;
+    strip_hash = true;
 
     // test-suite contains single-unit tests => multiple threads would be wasteful
     threadCount = 1;
+
+    OSTREAM = &out;
 
     srcSAXController control(sourceCodeStr);
     srcDispatch::srcDispatcher<srcDispatch::UnitPolicy> handler(this);
@@ -448,45 +458,6 @@ void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profil
     }
 }
 
-void SrcSliceHandler::ToJSON(std::ostream& out, bool strip_hash) const {
-    bool firstWrite = true;
-
-    ProgressBar* prog = (progressMode) ? new ProgressBar(profileMap.size()) : nullptr;
-
-    // start of JSON obj
-    out << "{\n";
-
-    for (auto& profiles : profileMap) {
-        for (auto& slice : profiles.second) {
-            if (!slice.containsDeclaration)
-                continue;
-
-            if (!firstWrite)
-                out << ",\n";
-            firstWrite = false;
-
-            std::string name(slice.variableName + '-' + slice.declPosition.ToNameString() + '-' + slice.checksum);
-
-            std::string profileIdentifier = (strip_hash) ? slice.shortKey() : slice.jsonKey();
-
-            out << "\"" << profileIdentifier << "\":{\n";
-            // stream the profile into the ostream ref.
-            WriteProfile(out, slice);
-            out << "}";
-        }
-
-        if (prog != nullptr) prog->Increment();
-    }
-
-    // end of JSON obj
-    out << "\n}";
-    
-    if (prog != nullptr) {
-        prog->Finish();
-        delete prog;
-    }
-}
-
 
 
 std::optional<std::vector<SliceProfile>::iterator> SrcSliceHandler::ArgumentProfile(const std::string& funcName, FunctionSignatureData& funcSig, int paramIndex) {
@@ -744,21 +715,66 @@ void SrcSliceHandler::Stage3() {
 }
 
 void SrcSliceHandler::ComputeInterprocedural() {
+    // attempt to stream resolved profiles while the main
+    // algorithm is active
+    std::thread ioThread([this] {
+        for (;;) {
+            SliceProfile* profile = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(ioQueueMutex);
+
+                // the thread will sleep unless it recvs a signal either because
+                // 1. an entry is in the queue
+                // 2. no new entries will arrive in the queue
+                ioCv.wait(lock, [this] {
+                    return !readySlices.empty() || interproceduralFinished.load(std::memory_order_acquire);
+                });
+
+                if (readySlices.empty()) return;
+                profile = readySlices.front();
+                readySlices.pop();
+            }
+            if (!profile->containsDeclaration) continue;
+
+            if (prepend_comma.load(std::memory_order_acquire))
+                *OSTREAM << ",\n";
+            prepend_comma.store(true, std::memory_order_release);
+
+            std::string profileIdentifier = (strip_hash) ? profile->shortKey() : profile->jsonKey();
+            *OSTREAM << "\"" << profileIdentifier << "\":{\n";
+            WriteProfile(*OSTREAM, *profile);
+            *OSTREAM << "}";
+        }
+    });
+
+    // when a slice has been resolved queue it to be
+    // streamed to output ostream target
+    auto publish = [this](SliceProfile& sp) {
+        {
+            std::lock_guard<std::mutex> lock(ioQueueMutex);
+            readySlices.push(&sp);
+        }
+        // signal a new entry entered the queue
+        ioCv.notify_one();
+    };
+
+    *OSTREAM << "{\n";
+
     for (int i = 0; i < iterations; ++i) {
+        const bool lastIteration = (i + 1 == iterations);
+
         if (progressMode || verboseMode) {
             std::cout << "[!] Interprocedural-Iteration: " << i+1 << "/" << iterations << "\n";
 
             if (idlebar != nullptr) idlebar->AttachProgression(profileMap.size());
 
             auto start = std::chrono::steady_clock::now();
-            
+
             for (auto& [name, profiles] : profileMap) {
                 for (auto& sp : profiles) {
-                    // ensure the resolve calls on
-                    // other iterations does not
-                    // instant-return
                     if (i > 0) sp.visited = false;
                     ResolveCalls(sp);
+                    if (lastIteration) publish(sp);
                 }
 
                 if (idlebar != nullptr) idlebar->IncrementProgress();
@@ -776,10 +792,21 @@ void SrcSliceHandler::ComputeInterprocedural() {
                 for (auto& sp : profiles) {
                     if (i > 0) sp.visited = false;
                     ResolveCalls(sp);
+                    if (lastIteration) publish(sp);
                 }
             }
         }
     }
+
+    {
+        std::lock_guard<std::mutex> lock(ioQueueMutex);
+        interproceduralFinished.store(true, std::memory_order_release);
+    }
+    // signal to all that no new items will enter the queue
+    ioCv.notify_all();
+    ioThread.join();
+
+    *OSTREAM << "\n}\n";
 }
 
 void SrcSliceHandler::ResolveCalls(SliceProfile &sp) {

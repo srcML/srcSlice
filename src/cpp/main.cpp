@@ -84,20 +84,21 @@ int main(int argc, char **argv)
             std::cout << "[\033[33mWARNING\033[0m] Expanding Pointer Aliasing may increase the time required to complete the program" << std::endl;
         }
 
-        SrcSliceHandler srcSliceHandler(info);
+        std::ostream* output = nullptr;
 
-        // write to either stdout or output file
         if (!outputFile.empty()) {
-            // allow output file to be written in
             outFile = std::ofstream(outputFile);
-            std::cout << "Writing to :: " << outputFile << "\n";
-            srcSliceHandler.ToJSON(outFile);
-            std::cout << "Output Saved to :: " << outputFile << "\n";
-            outFile.close();
+            output = &outFile;
         } else {
-            // write to stdout
-            srcSliceHandler.ToJSON(std::cout);
+            output = &std::cout;
         }
+
+        SrcSliceHandler srcSliceHandler(info, *output);
+
+        if (!outputFile.empty()) {
+            outFile.close();
+        }
+
         return 0;
     } catch (const std::exception& e) {
         std::cout << "\033[31m" << e.what() << "\033[0m" << std::endl;

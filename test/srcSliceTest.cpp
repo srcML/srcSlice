@@ -83,9 +83,8 @@ std::string StringsToArchive(std::vector<std::string> contents, std::vector<std:
 }
 
 std::string RunSrcSlice(std::string srcml, const TestArg& info) {
-    SrcSliceHandler srcSliceHandler(srcml, info);
     std::ostringstream results;
-    srcSliceHandler.ToJSON(results, true);
+    SrcSliceHandler srcSliceHandler(srcml, info, results);
     return results.str();
 }
 
