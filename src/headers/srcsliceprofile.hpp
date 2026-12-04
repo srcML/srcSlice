@@ -33,7 +33,10 @@ public:
             std::set<std::pair<SlicePosition, SlicePosition>> edges = {},
             bool containsDecl = false, bool visit = false);
 
-    SliceProfile(const SliceProfile& rhs);
+    SliceProfile(const SliceProfile&)               = default;
+    SliceProfile(SliceProfile&&)                    = default;
+    SliceProfile& operator=(const SliceProfile&)    = default;
+    SliceProfile& operator=(SliceProfile&&)         = default;
 
     bool operator==(const SliceProfile& rhs) const;
     bool operator!=(const SliceProfile& rhs) const;
@@ -80,7 +83,6 @@ public:
     bool visited = false;
     
     bool showControlEdges = false;
-    bool expandCalls = false;
 
     std::string currentPointerReference;
     bool ignorePtrRef = false;

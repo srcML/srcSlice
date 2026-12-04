@@ -32,12 +32,15 @@ int CPUCount() {
 #endif
 }
 
-SrcSliceHandler::SrcSliceHandler(const CliInfo& info) {
+SrcSliceHandler::SrcSliceHandler(const CliInfo& info, std::ostream& out) {
     verboseMode = info.verboseMode;
     progressMode = info.progressMode;
     calculateControlEdges = info.calculateControlEdges;
-    expandCalls = info.expandCalls;
+    iterations = info.iterations;
     expandAliases = info.expandAliases;
+    strip_hash = false;
+
+    OSTREAM = &out;
 
     // if an invalid number is passed default to 1 thread
     threadCount = (info.threadCount > 0) ? info.threadCount : 1;
@@ -52,27 +55,32 @@ SrcSliceHandler::SrcSliceHandler(const CliInfo& info) {
     
     if (progressMode) {
         // Save original buffers and Redirect cout and cerr
-        IdleBar idlebar;
+        idlebar = new IdleBar();
         std::cout << "[Slicing Started]" << "\n";
 
         auto start = std::chrono::steady_clock::now();
         control.parse(&handler); // Start parsing
+        
         unitsScaned.store(true, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(backlogMutex); }
+        backlogCv.notify_all();
 
         if (t.joinable()) t.join();
 
         // Restore original buffers
-        idlebar.Finish("[srcSAXController Parse]");
+        if (idlebar != nullptr) idlebar->Finish("[srcSAXController Parse]");
 
-        idlebar.Reset();
+        if (idlebar != nullptr) idlebar->Reset();
         Stage2();
-        idlebar.Finish("[Stage-2]");
+        if (idlebar != nullptr) idlebar->Finish("[Stage-2]");
 
-        idlebar.Reset();
+        if (idlebar != nullptr) idlebar->Reset();
         Stage3();
-        idlebar.Finish("[Stage-3]");
+        if (idlebar != nullptr) idlebar->Finish("[Stage-3]");
         
         std::cout << "[Slicing Finished]" << "\n";
+
+        if (idlebar != nullptr) delete idlebar;
         
         auto end = std::chrono::steady_clock::now();
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
@@ -83,6 +91,9 @@ SrcSliceHandler::SrcSliceHandler(const CliInfo& info) {
         control.parse(&handler); // Start parsing
 
         unitsScaned.store(true, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(backlogMutex); }
+        backlogCv.notify_all();
+
         if (t.joinable()) t.join();
 
         Stage2();
@@ -91,12 +102,19 @@ SrcSliceHandler::SrcSliceHandler(const CliInfo& info) {
 }
 
 // Use string srcml buffer ctor of srcSAXController
-SrcSliceHandler::SrcSliceHandler(std::string& sourceCodeStr, const TestArg& info): verboseMode(false) {
+SrcSliceHandler::SrcSliceHandler(
+    std::string& sourceCodeStr,
+    const TestArg& info,
+    std::ostream& out
+): verboseMode(false) {
     calculateControlEdges = info.calculateControlEdges;
     expandAliases = info.expandAliases;
+    strip_hash = true;
 
     // test-suite contains single-unit tests => multiple threads would be wasteful
     threadCount = 1;
+
+    OSTREAM = &out;
 
     srcSAXController control(sourceCodeStr);
     srcDispatch::srcDispatcher<srcDispatch::UnitPolicy> handler(this);
@@ -108,6 +126,9 @@ SrcSliceHandler::SrcSliceHandler(std::string& sourceCodeStr, const TestArg& info
     control.parse(&handler); // Start parsing
 
     unitsScaned.store(true, std::memory_order_release);
+    { std::lock_guard<std::mutex> lk(backlogMutex); }
+    backlogCv.notify_all();
+
     if (t.joinable()) t.join();
 
     Stage2();
@@ -131,160 +152,201 @@ void SrcSliceHandler::Notify(const srcDispatch::PolicyDispatcher *policy, const 
             fileDependencyTable[ctx.currentFilePath].push_back(includeData->path.ToString());
         }
 
-        // lock the backlog because main and p_thread access this queue obj
-        std::lock_guard<std::mutex> lock(backlogMutex);
-
-        // push worker into queue
-        backlog.push(
-            new SrcSliceWorker(unit, ctx, verboseMode, calculateControlEdges)
-        );
+        {
+            // lock the backlog because main and p_thread access this queue obj
+            std::lock_guard<std::mutex> lock(backlogMutex);
+    
+            // push worker into queue
+            backlog.push(
+                new SrcSliceWorker(unit, ctx, verboseMode, calculateControlEdges)
+            );
+        }
+        
+        backlogCv.notify_one();
     }
 }
+
+void SrcSliceHandler::consumeWorker(SrcSliceWorker* worker) {
+    if (worker == nullptr) return;
+    Blob& data = worker->data;
+
+    // manually move map entry values, merge will not merge if the keys between both maps exist
+    for (auto& profileGroup : data.profileMap) {
+        auto& dest = profileMap[profileGroup.first];
+        dest.insert(
+            dest.end(),
+            std::make_move_iterator(profileGroup.second.begin()),
+            std::make_move_iterator(profileGroup.second.end())
+        );
+    }
+
+    // manually move map entry values, merge will not merge if the keys between both maps exist
+    for (auto& funcSig : data.functionSigMap) {
+        auto& dest = functionSigMap[funcSig.first];
+        dest.insert(
+            dest.end(),
+            std::make_move_iterator(funcSig.second.begin()),
+            std::make_move_iterator(funcSig.second.end())
+        );
+    }
+
+    // all keys are expected to be unique
+    callsMap.merge(data.callsMap);
+    
+    // make_move_iterator prevents making copies
+    loopdata.insert(loopdata.end(),
+        std::make_move_iterator(data.loopdata.begin()),
+        std::make_move_iterator(data.loopdata.end())
+    );
+    forloopdata.insert(forloopdata.end(),
+        std::make_move_iterator(data.forloopdata.begin()),
+        std::make_move_iterator(data.forloopdata.end())
+    );
+    whileloopdata.insert(whileloopdata.end(),
+        std::make_move_iterator(data.whileloopdata.begin()),
+        std::make_move_iterator(data.whileloopdata.end())
+    );
+    dowhileloopdata.insert(dowhileloopdata.end(),
+        std::make_move_iterator(data.dowhileloopdata.begin()),
+        std::make_move_iterator(data.dowhileloopdata.end())
+    );
+    
+    ifdata.insert(ifdata.end(),
+        std::make_move_iterator(data.ifdata.begin()),
+        std::make_move_iterator(data.ifdata.end())
+    );
+    ifStmts.insert(ifStmts.end(),
+        std::make_move_iterator(data.ifStmts.begin()),
+        std::make_move_iterator(data.ifStmts.end())
+    );
+    elsedata.insert(elsedata.end(),
+        std::make_move_iterator(data.elsedata.begin()),
+        std::make_move_iterator(data.elsedata.end())
+    );
+    elseifdata.insert(elseifdata.end(),
+        std::make_move_iterator(data.elseifdata.begin()),
+        std::make_move_iterator(data.elseifdata.end())
+    );
+};
+
+void SrcSliceHandler::replaceWorker(SrcSliceWorker** worker) {
+    // in order for wait to use the lock it must be unique_lock
+    // to allow responsibility delegation
+    // lock_gaurds cannot be moved nor copied!!!
+    std::unique_lock<std::mutex> lock(backlogMutex);
+
+    // wait for the backlogCv.notify_one() in Notify to ping
+    // this wait to continue execution to avoid race-conditions
+    backlogCv.wait(lock, [this] {
+        bool hasWork    = !backlog.empty();
+        bool scansFinished = unitsScaned.load(std::memory_order_acquire);
+        // when true stop waiting
+        return hasWork || scansFinished;
+    });
+
+    *worker = nullptr;
+    if (backlog.empty()) return;
+
+    *worker = backlog.front();
+    backlog.pop();
+};
 
 void SrcSliceHandler::ManageThreads() {
-    auto MergeStructures = [this](SrcSliceWorker* worker) {
-        if (worker == nullptr) return;
-        Blob& data = worker->data;
+    std::vector<std::thread> pool;
+    pool.reserve(threadCount);
 
-        // manually move map entry values, merge will not merge if the keys between both maps exist
-        for (auto& profileGroup : data.profileMap) {
-            auto& dest = profileMap[profileGroup.first];
-            dest.insert(
-                dest.end(),
-                std::make_move_iterator(profileGroup.second.begin()),
-                std::make_move_iterator(profileGroup.second.end())
-            );
-        }
+    for (int i = 0; i < threadCount; ++i) {
+        pool.emplace_back([this] {
+            // thread body (main)
+            SrcSliceWorker* w = nullptr;
+            for (;;) {
+                // ensures that if there are jobs in
+                // the backlog that theyre inserted
+                // in the pool and conpleted
+                replaceWorker(&w);
+                if (w == nullptr) return;
 
-        // manually move map entry values, merge will not merge if the keys between both maps exist
-        for (auto& funcSig : data.functionSigMap) {
-            auto& dest = functionSigMap[funcSig.first];
-            dest.insert(
-                dest.end(),
-                std::make_move_iterator(funcSig.second.begin()),
-                std::make_move_iterator(funcSig.second.end())
-            );
-        }
+                w->Perform();
 
-        // all keys are expected to be unique
-        callsMap.merge(data.callsMap);
-        
-        // make_move_iterator prevents making copies
-        loopdata.insert(loopdata.end(),
-            std::make_move_iterator(data.loopdata.begin()),
-            std::make_move_iterator(data.loopdata.end())
-        );
-        forloopdata.insert(forloopdata.end(),
-            std::make_move_iterator(data.forloopdata.begin()),
-            std::make_move_iterator(data.forloopdata.end())
-        );
-        whileloopdata.insert(whileloopdata.end(),
-            std::make_move_iterator(data.whileloopdata.begin()),
-            std::make_move_iterator(data.whileloopdata.end())
-        );
-        dowhileloopdata.insert(dowhileloopdata.end(),
-            std::make_move_iterator(data.dowhileloopdata.begin()),
-            std::make_move_iterator(data.dowhileloopdata.end())
-        );
-        
-        ifdata.insert(ifdata.end(),
-            std::make_move_iterator(data.ifdata.begin()),
-            std::make_move_iterator(data.ifdata.end())
-        );
-        ifStmts.insert(ifStmts.end(),
-            std::make_move_iterator(data.ifStmts.begin()),
-            std::make_move_iterator(data.ifStmts.end())
-        );
-        elsedata.insert(elsedata.end(),
-            std::make_move_iterator(data.elsedata.begin()),
-            std::make_move_iterator(data.elsedata.end())
-        );
-        elseifdata.insert(elseifdata.end(),
-            std::make_move_iterator(data.elseifdata.begin()),
-            std::make_move_iterator(data.elseifdata.end())
-        );
-
-        /*
-            while under the mutex lock:
-                - perform interprocedural against the shared structure
-                  after merging it with a sub-structure
-
-                - gather partial slices that later are dealt with via
-                  the second pass (finalize)
-        */
-    };
-
-    auto replaceWorker = [this](SrcSliceWorker** worker) {
-        // lock the backlog because main and p_thread access this queue obj
-        std::lock_guard<std::mutex> lock(backlogMutex);
-
-        if (!backlog.empty()) {
-            if (backlog.front() != nullptr) {
-                // start worker
-                *worker = backlog.front();
-                (*worker)->Start();
-            }
-
-            // remove from backlog
-            backlog.pop();
-        }
-    };
-    
-    std::vector<SrcSliceWorker*> workers(threadCount, nullptr);
-    bool runningJobs = true;
-
-    while (runningJobs) {
-        int activeJobs = 0;
-
-        for (int i = 0; i < threadCount; ++i) {
-            if (workers[i] != nullptr) {
-                if (workers[i]->Finished()) {
-                    workers[i]->WaitForJob();
-                    
-                    // merge worker blob into main structure
-                    MergeStructures(workers[i]);
-                    
-                    // replace worker with front of queue
-                    delete workers[i]; // deallocate SrcSliceWorker object
-                    workers[i] = nullptr;
-                } else {
-                    // job is active do not continue
-                    // the iteration and potentially replace this active worker
-                    ++activeJobs;
-                    continue;
+                {
+                    std::lock_guard<std::mutex> lk(mergeMutex);
+                    consumeWorker(w);
                 }
+                delete w;
             }
-
-            // pass pointer by reference so we can reassign its reference
-            replaceWorker(&workers[i]);
-
-            // replaced workers should be marked as an active job
-            if (workers[i] != nullptr) {
-                ++activeJobs;
-            }
-        }
-
-        // all jobs have been dispatched and completed
-        // and no jobs are active
-        bool allDone = unitsScaned.load(std::memory_order_acquire)
-                   && backlog.empty()
-                   && activeJobs == 0;
-
-        if (allDone) {
-            runningJobs = false;
-        }
+        });
     }
+
+    for (auto& job : pool) job.join();
 }
 
-std::string SrcSliceHandler::Profile2Str(const SliceProfile& profile) const {
-    std::ostringstream out;
+
+
+void SrcSliceHandler::WriteProfile(std::ostream& out, const SliceProfile& profile) const {
+    // create temp local copies of uses, defs, dvars, aliases, and ctrlEdges
+    // that are later streamed to a ostream ref and deallocated afterwards
+    std::set<SlicePosition>                             tmp_definitions = profile.definitions;
+    std::set<SlicePosition>                             tmp_uses = profile.uses;
+    std::set<std::pair<std::string, SlicePosition>>     tmp_dvars = profile.dvars;
+    std::set<std::pair<std::string, SlicePosition>>     tmp_aliases = profile.aliases;
+    std::set<std::pair<SlicePosition, SlicePosition>>   tmp_controlEdges = profile.controlEdges;
+
+    // iterate over calls and perform unions into our tmps
+    for (auto& cfunc : profile.cfunctions) {
+        auto& callBlob = callsMap.at(cfunc.callKey);
+        for (auto& param : callBlob.paramSlices) {
+            if (!param.has_value()) continue;
+            auto argSliceItr = param.value();
+            
+            if (!argSliceItr->isReference && !argSliceItr->isPointer) {
+                // pass by value
+                tmp_uses.insert(
+                    argSliceItr->definitions.begin(),
+                    argSliceItr->definitions.end());
+            } else {
+                // pass by reference
+                tmp_definitions.insert(
+                    argSliceItr->definitions.begin(),
+                    argSliceItr->definitions.end());
+            }
+
+            // ensure we do not remove the initial decl from a slices definitions set
+            if (profile.declPosition != argSliceItr->declPosition) {
+                // Parameter initial declaration def line is considered a use towards the argument
+                tmp_definitions.erase(argSliceItr->declPosition);
+            }
+            tmp_uses.insert(argSliceItr->declPosition);
+
+            tmp_uses.insert(
+                argSliceItr->uses.begin(),
+                argSliceItr->uses.end());
+
+            // ensure dependencies and aliases are within local-scope
+            if (profile.function == argSliceItr->function) {
+                tmp_aliases.insert(
+                    argSliceItr->aliases.begin(),
+                    argSliceItr->aliases.end()
+                );
+                tmp_dvars.insert(
+                    argSliceItr->dvars.begin(),
+                    argSliceItr->dvars.end()
+                );
+            }
+
+            // move the control edges over
+            tmp_controlEdges.insert(
+                argSliceItr->controlEdges.begin(),
+                argSliceItr->controlEdges.end()
+            );
+        }
+    }
 
     out << "    \"file\":\"" << profile.file << "\"," << "\n";
     out << "    \"language\":\"" << profile.language << "\"," << "\n";
     
     out << "    \"namespace\":[";
     bool first = true;
-    for (auto nameSpace : profile.containingNameSpaces) {
+    for (auto& nameSpace : profile.containingNameSpaces) {
         if (!first) {
             out << ",";
         }
@@ -302,7 +364,7 @@ std::string SrcSliceHandler::Profile2Str(const SliceProfile& profile) const {
 
     out << "    \"dependence\":[";
     first = true;
-    for (auto dvar : profile.dvars) {
+    for (auto& dvar : tmp_dvars) {
         if (!first) {
             out << ",";
         }
@@ -310,10 +372,11 @@ std::string SrcSliceHandler::Profile2Str(const SliceProfile& profile) const {
         first = false;
     }
     out << "]," << "\n";
+    tmp_dvars.clear();
 
     out << "    \"aliases\":[";
     first = true;
-    for (auto alias : profile.aliases) {
+    for (auto& alias : tmp_aliases) {
         if (!first) {
             out << ",";
         }
@@ -321,16 +384,17 @@ std::string SrcSliceHandler::Profile2Str(const SliceProfile& profile) const {
         first = false;
     }
     out << "]," << "\n";
+    tmp_aliases.clear();
 
     out << "    \"calls\":[";
     first = true;
-    for (auto cfunc : profile.cfunctions) {
+    for (auto& cfunc : profile.cfunctions) {
         if (!first) {
             out << ",";
         }
 
         bool innerFirst = true;
-        for (const CallBlob& call : callsMap.at(cfunc.callKey)) {
+        for (const CallBlob& call : callsMap.at(cfunc.callKey).calls) {
             if (!innerFirst) {
                 out << ",";
             }
@@ -338,9 +402,6 @@ std::string SrcSliceHandler::Profile2Str(const SliceProfile& profile) const {
                         "\"functionName\":\"" << call.functionName;
                         out << "\",\"parameter\":\"" << call.parameterIndex;
                         out << "\",\"definitionPosition\":" << call.funcPos.StartToString();
-                        if (profile.expandCalls) {
-                            out << ",\"endOfFunction\":" << call.funcPos.EndToString();
-                        }
                         out << ",\"invoke\":" << call.invokePosition.StartToString() <<
                     "}";
 
@@ -354,7 +415,7 @@ std::string SrcSliceHandler::Profile2Str(const SliceProfile& profile) const {
     // "use": [ { "start": "2:10", "end": "2:17" }, ... ]
     out << "    \"use\":[";
     first = true;
-    for (auto use : profile.uses) {
+    for (auto& use : tmp_uses) {
         if (!first) {
             out << ",";
         }
@@ -362,24 +423,26 @@ std::string SrcSliceHandler::Profile2Str(const SliceProfile& profile) const {
         first = false;
     }
     out << "]," << "\n";
+    tmp_uses.clear();
 
     // "definition": [ { "start": "2:10", "end": "2:17" }, ... ]
     out << "    \"definition\":[";
     first = true;
-    for (auto def : profile.definitions) {
+    for (auto& def : tmp_definitions) {
         if (!first) {
             out << ",";
         }
         out << def.StartToString();
         first = false;
     }
+    tmp_definitions.clear();
 
     if (profile.showControlEdges) {
         out << "]," << "\n";
 
         out << "    \"controlEdges\":[";
         first = true;
-        for (auto edge : profile.controlEdges) {
+        for (auto& edge : tmp_controlEdges) {
             if (!first) {
                 out << ",";
             }
@@ -388,97 +451,61 @@ std::string SrcSliceHandler::Profile2Str(const SliceProfile& profile) const {
             first = false;
         }
         out << "]" << "\n";
+
+        tmp_controlEdges.clear();
     } else {
         out << "]" << "\n";
     }
-
-    return out.str();
-}
-
-std::string SrcSliceHandler::ToJSON(bool strip_hash) const {
-    std::ostringstream sliceOutput;
-
-    sliceOutput << "{\n";
-    bool writtenSlices = false;
-
-    for (auto& profiles : profileMap) {
-        for (auto& slice : profiles.second) {
-            if (!slice.containsDeclaration)
-                continue;
-
-            writtenSlices = true;
-            std::string name(slice.variableName + '-' + slice.declPosition.ToNameString() + '-' + slice.checksum);
-
-            std::string profileIdentifier = (strip_hash) ? slice.shortKey() : slice.jsonKey();
-
-            sliceOutput << "\"" << profileIdentifier << "\":{\n";
-            sliceOutput << Profile2Str(slice);
-            sliceOutput << "},\n";
-        }
-    }
-
-    // remove trailing comma
-    std::string stream2string = sliceOutput.str();
-    sliceOutput.clear();
-
-    // remove trailing comma
-    if (writtenSlices) {
-        stream2string.resize(stream2string.length() - 2);
-    }
-
-    // closing of the entire JSON object
-    stream2string += "\n}";
-    return stream2string;
 }
 
 
 
-SliceProfileIterator SrcSliceHandler::ArgumentProfile(const std::string& funcName, FunctionSignatureData& funcSig, int paramIndex) {
+std::optional<std::vector<SliceProfile>::iterator> SrcSliceHandler::ArgumentProfile(const std::string& funcName, FunctionSignatureData& funcSig, int paramIndex) {
+    std::optional<std::vector<SliceProfile>::iterator> profile;
+
     if (
         funcSig.parameters.empty() ||
         paramIndex < 0 ||
         paramIndex >= funcSig.parameters.size()
-    ) return profileMap.end();
+    ) return profile;
 
     const auto& target = funcSig.parameters[paramIndex];
-    if (!target || !target->name) return profileMap.end();
+    if (!target || !target->name) return profile;
 
-    auto Spi = profileMap.find(target->name.ToString());
-    for (auto& param : funcSig.parameters) {
-        if (!param) continue;
-        if (!param->name) continue;
-
-        auto argSpi = profileMap.find(param->name.ToString());
-
-        if (argSpi == profileMap.end()) {
-            if (verboseMode) {
-                std::cout << "[-] " << __FUNCTION__ << ":" << __LINE__ << " | Could not find SliceProfile for parameter '"
-                << param->name.ToString() << "' of function '" << funcName << "'" << "\n";
-            }
-            continue;
+    auto sliceGroup = profileMap.find(target->name.ToString());
+    if (sliceGroup == profileMap.end()) {
+        if (verboseMode) {
+            std::cout << "[-] " << __FUNCTION__ << ":" << __LINE__ << " | Could not find SliceProfile for parameter '"
+            << target->name.ToString() << "' of function '" << funcName << "'" << "\n";
         }
-
-        for (SliceProfile& profile : argSpi->second) {
-            // attempt to finger-print based on contained file
-            if (profile.file != funcSig.currentFilePath)
-                continue;
-
-            // attempt to finger-print based on decl position
-            SlicePosition paramPos(
-                funcSig.parameters.at(paramIndex)->name->startPosition,
-                funcSig.parameters.at(paramIndex)->name->endPosition,
-                funcSig.currentFilePath
-            );
-            if (profile.declPosition != paramPos)
-                continue;
-
-            if (profile.visited) return Spi;
-
-            ResolveCalls(profile);
-        }
+        return profile;
     }
 
-    return Spi;
+    for (
+        auto spi = sliceGroup->second.begin();
+        spi != sliceGroup->second.end();
+        ++spi
+    ) {
+        // attempt to finger-print based on contained file
+        if (spi->file != funcSig.currentFilePath)
+            continue;
+
+        // attempt to finger-print based on decl position
+        SlicePosition paramPos(
+            funcSig.parameters.at(paramIndex)->name->startPosition,
+            funcSig.parameters.at(paramIndex)->name->endPosition,
+            funcSig.currentFilePath
+        );
+        if (spi->declPosition != paramPos)
+            continue;
+
+        profile = spi;
+        if (spi->visited) return profile;
+        ResolveCalls(*spi);
+        break;
+    }
+
+    return profile;
 }
 
 
@@ -488,9 +515,34 @@ void SrcSliceHandler::Stage2() {
 
     /** Merge Fragement Slices + Update as many undefined calls as possible */
 
-    for (auto& [name, profiles] : profileMap) {
-        mergeFragments(profiles);
-    }
+    std::thread t1([this] {
+        // thread body (main)
+        std::vector<std::thread> pool;
+        pool.reserve(threadCount);
+
+        for (int i = 0; i < threadCount; ++i) {
+            pool.emplace_back([this, i] {
+                // thread body (main)
+                size_t GAP = (profileMap.size() / threadCount);
+                size_t idx = i * GAP;
+
+                // perform bounds check to prevent exceeding passed end()
+                auto itr = std::ranges::next(profileMap.begin(), idx, profileMap.end());
+                if (itr == profileMap.end()) return;
+
+                for (
+                    size_t j = 0;
+                    (i != threadCount - 1) ? j < GAP : itr != profileMap.end();
+                ) {
+                    mergeFragments(itr->second);
+
+                    ++itr;
+                    ++j;
+                }
+            });
+        }
+        for (auto& job : pool) job.join();
+    });
 
     /*
         There will only be one blob per key in the map
@@ -500,10 +552,43 @@ void SrcSliceHandler::Stage2() {
         resolveCalls will append resolved CallBlobs into
         that vector which is later printed by the handler.
     */
-    for (auto& entry : callsMap) {
-        if (entry.second.front().funcPos.HasDefinition()) continue;
-        UpdateCalls(entry.second);
-    }
+    
+    std::thread t2([this] {
+        // thread body (main)
+        std::vector<std::thread> pool;
+        pool.reserve(threadCount);
+
+        for (int i = 0; i < threadCount; ++i) {
+            pool.emplace_back([this, i] {
+                // thread body (main)
+                size_t GAP = (callsMap.size() / threadCount);
+                size_t idx = i * GAP;
+
+                // perform bounds check to prevent exceeding passed end()
+                auto itr = std::ranges::next(callsMap.begin(), idx, callsMap.end());
+                if (itr == callsMap.end()) return;
+
+                for (
+                    size_t j = 0;
+                    (i != threadCount - 1) ? j < GAP : itr != callsMap.end();
+                ) {
+                    if (!itr->second.calls.front().funcPos.HasDefinition()) {
+                        UpdateCalls(itr->second.calls);
+                    }
+                    
+                    // for overloaded situations the number of Slice profile iterators
+                    // will match the size of the number of calls
+                    itr->second.paramSlices.resize(itr->second.calls.size());
+
+                    ++itr;
+                    ++j;
+                }
+            });
+        }
+        for (auto& job : pool) job.join();
+    });
+
+    t1.join(); t2.join();
 
     if (verboseMode || progressMode) std::cout << "[*] Finished Stage-2" << "\n";
 }
@@ -630,11 +715,98 @@ void SrcSliceHandler::Stage3() {
 }
 
 void SrcSliceHandler::ComputeInterprocedural() {
-    for (auto& [name, profiles] : profileMap) {
-        for (auto& sp : profiles) {
-            ResolveCalls(sp);
+    // attempt to stream resolved profiles while the main
+    // algorithm is active
+    std::thread ioThread([this] {
+        for (;;) {
+            SliceProfile* profile = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(ioQueueMutex);
+
+                // the thread will sleep unless it recvs a signal either because
+                // 1. an entry is in the queue
+                // 2. no new entries will arrive in the queue
+                ioCv.wait(lock, [this] {
+                    return !readySlices.empty() || interproceduralFinished.load(std::memory_order_acquire);
+                });
+
+                if (readySlices.empty()) return;
+                profile = readySlices.front();
+                readySlices.pop();
+            }
+            if (!profile->containsDeclaration) continue;
+
+            if (prepend_comma.load(std::memory_order_acquire))
+                *OSTREAM << ",\n";
+            prepend_comma.store(true, std::memory_order_release);
+
+            std::string profileIdentifier = (strip_hash) ? profile->shortKey() : profile->jsonKey();
+            *OSTREAM << "\"" << profileIdentifier << "\":{\n";
+            WriteProfile(*OSTREAM, *profile);
+            *OSTREAM << "}";
+        }
+    });
+
+    // when a slice has been resolved queue it to be
+    // streamed to output ostream target
+    auto publish = [this](SliceProfile& sp) {
+        {
+            std::lock_guard<std::mutex> lock(ioQueueMutex);
+            readySlices.push(&sp);
+        }
+        // signal a new entry entered the queue
+        ioCv.notify_one();
+    };
+
+    *OSTREAM << "{\n";
+
+    for (int i = 0; i < iterations; ++i) {
+        const bool lastIteration = (i + 1 == iterations);
+
+        if (progressMode || verboseMode) {
+            std::cout << "[!] Interprocedural-Iteration: " << i+1 << "/" << iterations << "\n";
+
+            if (idlebar != nullptr) idlebar->AttachProgression(profileMap.size());
+
+            auto start = std::chrono::steady_clock::now();
+
+            for (auto& [name, profiles] : profileMap) {
+                for (auto& sp : profiles) {
+                    if (i > 0) sp.visited = false;
+                    ResolveCalls(sp);
+                    if (lastIteration) publish(sp);
+                }
+
+                if (idlebar != nullptr) idlebar->IncrementProgress();
+            }
+
+            if (idlebar != nullptr) idlebar->DetachProgression();
+
+            auto end = std::chrono::steady_clock::now();
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+            elapsed_ms /= 1000;
+            elapsed_ms /= 60;
+            std::cout << " |___ Time Elapsed: " << elapsed_ms << " min\n";
+        } else {
+            for (auto& [name, profiles] : profileMap) {
+                for (auto& sp : profiles) {
+                    if (i > 0) sp.visited = false;
+                    ResolveCalls(sp);
+                    if (lastIteration) publish(sp);
+                }
+            }
         }
     }
+
+    {
+        std::lock_guard<std::mutex> lock(ioQueueMutex);
+        interproceduralFinished.store(true, std::memory_order_release);
+    }
+    // signal to all that no new items will enter the queue
+    ioCv.notify_all();
+    ioThread.join();
+
+    *OSTREAM << "\n}\n";
 }
 
 void SrcSliceHandler::ResolveCalls(SliceProfile &sp) {
@@ -657,137 +829,76 @@ void SrcSliceHandler::ResolveCalls(SliceProfile &sp) {
         if (cfunc.ignore)
             continue;
 
-        for (const CallBlob& data : callsMap.at(cfunc.callKey)) {
-            auto funcSigCollection = functionSigMap.find(data.functionName);
-    
-            // no func. sig. group found
-            if (funcSigCollection == functionSigMap.end()) {
-                if (verboseMode) {
-                    std::cout << "[-] " << __FUNCTION__ << ":" << __LINE__ <<
-                    " | Cannot find Function Signature Collection for '" << data.functionName << "'" << "\n";
-                }
-                continue;
-            }
-    
-            size_t sigIndex = 0;
-            
-            // Attempt to fingerprint the right signature based on
-            // function call definition line and called function
-            // def line data
-            for (sigIndex = 0; sigIndex < funcSigCollection->second.size(); ++sigIndex) {
-                if (data.funcPos == funcSigCollection->second[sigIndex].position) {
-                    break;
-                }
-            }
-    
-            if (sigIndex >= funcSigCollection->second.size()) continue;
-    
-            if (funcSigCollection->second[sigIndex].name.empty()) {
-                continue; // the name is not usable in computation
-            }
-    
-            std::string simpleFunctionName = SrcSliceOperations::GetSimpleFunctionName(funcSigCollection->second[sigIndex].name);
-    
-            unsigned int ArgProfParam = data.parameterIndex - 1;
-    
-            // Ensure before we run ArgumentProfile that parameters has non-zero size and can be indexed safely
-    
-            /*** @todo look for potential issues with overload case */
-    
-            bool matchingName = data.functionName == simpleFunctionName;
-            bool containsParameters = !funcSigCollection->second[sigIndex].parameters.empty();
-            bool validSigIndex = sigIndex < funcSigCollection->second.size();
-            bool validArgIndex = ArgProfParam < funcSigCollection->second[sigIndex].parameters.size();
-    
-            if (!matchingName || !containsParameters || !validSigIndex || !validArgIndex) {
-                continue;
-            }
-    
-            if (!funcSigCollection->second[sigIndex].parameters[ArgProfParam]->name) {
-                continue;
-            }
-    
-            // Only run this section if the parameter name can be extracted
-            auto argProfileGroup = ArgumentProfile(
-                data.functionName,
-                funcSigCollection->second[sigIndex],
-                ArgProfParam
-            );
-    
-            if (argProfileGroup == profileMap.end()) {
-                if (verboseMode) {
-                    std::cout << "[-] " << __FUNCTION__ << ":" << __LINE__ << " | ArgumentProfile could not resolve SliceProfile for Call '"
-                    << data.functionName << "[" << ArgProfParam << "]" << "'" << "\n";
-                }
-                continue;
-            }
-    
-            auto argSliceItr = argProfileGroup->second.begin();
-            for (argSliceItr = argProfileGroup->second.begin(); argSliceItr != argProfileGroup->second.end(); ++argSliceItr) {
-                if (!argSliceItr->containsDeclaration)
+        auto& paramData = callsMap.at(cfunc.callKey);
+
+        for (size_t i = 0; i < paramData.calls.size(); ++i) {
+            auto& data = paramData.calls[i];
+            auto& paramSlice = paramData.paramSlices[i];
+
+            if (!paramSlice.has_value()) {
+                auto funcSigCollection = functionSigMap.find(data.functionName);
+
+                // no func. sig. group found
+                if (funcSigCollection == functionSigMap.end()) {
+                    if (verboseMode) {
+                        std::cout << "[-] " << __FUNCTION__ << ":" << __LINE__ <<
+                        " | Cannot find Function Signature Collection for '" << data.functionName << "'" << "\n";
+                    }
                     continue;
-                if (SrcSliceOperations::GetSimpleFunctionName(argSliceItr->function) != data.functionName)
-                    continue;
-    
-                auto paramDecl = funcSigCollection->second[sigIndex].parameters[ArgProfParam];
-                SlicePosition paramDeclPos(
-                    paramDecl->name->startPosition,
-                    paramDecl->name->endPosition,
-                    funcSigCollection->second[sigIndex].currentFilePath
+                }
+                
+                // Attempt to fingerprint the right signature based on
+                // function call definition line and called function
+                // def line data
+                auto funcItr = std::find_if(
+                    funcSigCollection->second.begin(),
+                    funcSigCollection->second.end(),
+                    [&data](const FunctionSignatureData& sig) {
+                        return !sig.name.empty() &&
+                               !sig.parameters.empty() &&
+                               data.funcPos == sig.position;
+                    }
                 );
-    
-                // potential match found for parameter slice associated with argument (sp)
-                if (argSliceItr->declPosition == paramDeclPos) {
-                    break;
+        
+                if (funcItr == funcSigCollection->second.end()) continue;
+        
+                std::string simpleFunctionName = SrcSliceOperations::GetSimpleFunctionName(funcItr->name);
+        
+                unsigned int ArgProfParam = data.parameterIndex - 1;
+        
+                // Ensure before we run ArgumentProfile that parameters has non-zero size and can be indexed safely
+        
+                /*** @todo look for potential issues with overload case */
+        
+                bool matchingName = data.functionName == simpleFunctionName;
+                bool validArgIndex = ArgProfParam < funcItr->parameters.size();
+        
+                if (!matchingName || !validArgIndex) {
+                    continue;
+                }
+        
+                if (!funcItr->parameters[ArgProfParam]->name) {
+                    continue;
+                }
+        
+                // Only run this section if the parameter name can be extracted
+                paramSlice = ArgumentProfile(
+                    data.functionName,
+                    *funcItr,
+                    ArgProfParam
+                );
+        
+                if (!paramSlice.has_value()) {
+                    if (verboseMode) {
+                        std::cout << "[-] " << __FUNCTION__ << ":" << __LINE__ << " | ArgumentProfile could not resolve SliceProfile for Call '"
+                        << data.functionName << "[" << ArgProfParam << "]" << "'" << "\n";
+                    }
+                    continue;
                 }
             }
-    
-            if (argSliceItr == argProfileGroup->second.end())
-                continue;
-    
-            // sp unions slice data from the argSliceItr because
-            // sp is passed into some method and resolves to argSliceItr
-    
-            if (!argSliceItr->isReference && !argSliceItr->isPointer) {
-                // pass by value
-                sp.uses.insert(
-                    argSliceItr->definitions.begin(),
-                    argSliceItr->definitions.end());
-            } else {
-                // pass by reference
-                sp.definitions.insert(
-                    argSliceItr->definitions.begin(),
-                    argSliceItr->definitions.end());
-            }
-    
-            // ensure we do not remove the initial decl from a slices definitions set
-            if (sp.declPosition != argSliceItr->declPosition) {
-                // Parameter initial declaration def line is considered a use towards the argument
-                sp.definitions.erase(argSliceItr->declPosition);
-            }
-            sp.uses.insert(argSliceItr->declPosition);
-    
-            sp.uses.insert(
-                argSliceItr->uses.begin(),
-                argSliceItr->uses.end());
-    
-            // ensure dependencies and aliases are within local-scope
-            if (sp.function == argSliceItr->function) {
-                sp.aliases.insert(
-                    argSliceItr->aliases.begin(),
-                    argSliceItr->aliases.end()
-                );
-                sp.dvars.insert(
-                    argSliceItr->dvars.begin(),
-                    argSliceItr->dvars.end()
-                );
-            }
-    
-            // move the control edges over
-            sp.controlEdges.insert(
-                argSliceItr->controlEdges.begin(),
-                argSliceItr->controlEdges.end());
-    
+
+            auto argSliceItr = paramSlice.value();
+
             // after iterating all cfuncs we move over
             // cfunc data from these complement profiles
             // to avoid extra iterations over visited calls &
@@ -796,9 +907,8 @@ void SrcSliceHandler::ResolveCalls(SliceProfile &sp) {
                 callsToInsert.insert(cFunc);
             }
         }
-
     }
-    
+
     // move cfunc data over
     for (const auto& cFunc : callsToInsert) {
         sp.cfunctions.insert(cFunc);
