@@ -17,6 +17,7 @@
 #include <chrono>
 #include <atomic>
 #include <thread>
+#include <optional>
 
 #include <exception>
 #include <unordered_map>
@@ -45,9 +46,17 @@ typedef srcDispatch::DeltaElement<std::shared_ptr<srcDispatch::BlockData>> Block
 typedef std::vector<srcDispatch::DeltaElement<std::shared_ptr<srcDispatch::FunctionData>>> Functions;
 typedef std::vector<srcDispatch::DeltaElement<std::shared_ptr<srcDispatch::ClassData>>> Classes;
 
+struct ParamSlice {
+    std::vector<CallBlob> calls;
+    std::vector<std::optional<
+        std::vector<SliceProfile>::iterator
+    >> paramSlices;
+};
+
 // sub-structure data that is later passed and unioned into the larger main structure
 struct Blob {
     std::unordered_map<std::string, std::vector<SliceProfile>> profileMap;
+    std::unordered_map<size_t, ParamSlice> callsMap;
 
     std::vector<SlicePosition> loopdata;
     std::vector<SlicePosition> forloopdata;
@@ -164,6 +173,13 @@ namespace SrcSliceOperations {
     bool isLogical(const std::string& expr_op);
 
     bool isWhiteSpace(const std::string& str);
+
+
+    /**
+     * Converts a string into a size_t hash
+     * that can be used for look-ups
+     */
+    size_t str2hash(std::string value);
 };
 
 class SrcSliceWorker {
