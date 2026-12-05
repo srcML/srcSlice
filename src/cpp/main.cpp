@@ -44,10 +44,10 @@ int main(int argc, char **argv)
     app.add_option  ("-i, --iterations",  iterations,               "Number of iterations of interprocedural")
         ->default_val(iterations);
 
-    app.add_flag    ("-c, --control-edges", showControlEdges,       "Display Control-Edges of the Slice");
-    app.add_flag    ("-a, --expand-aliases", expandAliases,         "Expand Alias list");
-    app.add_flag    ("-v, --verbose", verboseMode,                  "Display Debug Info when Slicing");
-    app.add_flag    ("-p, --progress", feedbackMode,                "Display Feedback Progress Bars");
+    app.add_flag    ("-c, --control-edges", showControlEdges,       "Compute Control-Edges for all Slices");
+    app.add_flag    ("-a, --expand-aliases", expandAliases,         "Perform Computations with Slice's Aliases");
+    app.add_flag    ("-v, --verbose", verboseMode,                  "Display Debug Info at Runtime");
+    app.add_flag    ("-p, --progress", feedbackMode,                "Display Visual Feedback at Runtime");
     
     CLI11_PARSE(app, argc, argv);
 
@@ -82,6 +82,10 @@ int main(int argc, char **argv)
 
         if (expandAliases) {
             std::cout << "[\033[33mWARNING\033[0m] Expanding Pointer Aliasing may increase the time required to complete the program" << std::endl;
+        }
+
+        if (iterations > 1) {
+            std::cout << "[\033[33mWARNING\033[0m] More iterations will generate more detailed slices this may increase the time required to complete the program" << std::endl;
         }
 
         std::ostream* output = nullptr;
