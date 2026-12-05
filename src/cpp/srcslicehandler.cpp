@@ -192,6 +192,8 @@ void SrcSliceHandler::consumeWorker(SrcSliceWorker* worker) {
 
     // all keys are expected to be unique
     callsMap.merge(data.callsMap);
+
+    if (!calculateControlEdges) return;
     
     // make_move_iterator prevents making copies
     loopdata.insert(loopdata.end(),

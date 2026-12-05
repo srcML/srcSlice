@@ -754,7 +754,7 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
         if (!ifcntl) return;
 
         SlicePosition ifStmtPos(ifcntl->startPosition, ifcntl->endPosition, sctx.currentFilePath);
-        if (data.ifStmts.size() == 0 || data.ifStmts.back() != ifStmtPos) {
+        if (data.calculateControlEdges && (data.ifStmts.size() == 0 || data.ifStmts.back() != ifStmtPos)) {
             data.ifStmts.push_back(ifStmtPos);
         }
 
@@ -787,7 +787,7 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
                 }
 
                 // minimize duplicate entries
-                if (data.ifdata.size() == 0 || data.ifdata.back() != ifPos)
+                if (data.calculateControlEdges && (data.ifdata.size() == 0 || data.ifdata.back() != ifPos))
                     data.ifdata.push_back(ifPos);
 
                 ProcessStmts(data, sctx, funcData, ifData->block, className);
@@ -817,7 +817,7 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
                 }
                 
                 // track elseif block data for later usage
-                if (data.elseifdata.size() == 0 || data.elseifdata.back() != elifPos)
+                if (data.calculateControlEdges && (data.elseifdata.size() == 0 || data.elseifdata.back() != elifPos))
                     data.elseifdata.push_back(elifPos);
 
                 ProcessStmts(data, sctx, funcData, elseIfData->block, className);
@@ -828,7 +828,7 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
                 SlicePosition elsePos(elseData->startPosition, elseData->endPosition, sctx.currentFilePath);
 
                 // minimize duplicate entries
-                if (data.elsedata.size() == 0 || data.elsedata.back() != elsePos)
+                if (data.calculateControlEdges && (data.elsedata.size() == 0 || data.elsedata.back() != elsePos))
                     data.elsedata.push_back(elsePos);
 
                 ProcessStmts(data, sctx, funcData, elseData->block, className);
@@ -966,10 +966,12 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
             }
         }
 
-        SlicePosition forPos(forData->startPosition, forData->endPosition, sctx.currentFilePath);
-
-        data.loopdata.push_back(forPos);
-        data.forloopdata.push_back(forPos);
+        if (data.calculateControlEdges) {
+            SlicePosition forPos(forData->startPosition, forData->endPosition, sctx.currentFilePath);
+    
+            data.loopdata.push_back(forPos);
+            data.forloopdata.push_back(forPos);
+        }
 
         ProcessStmts(data, sctx, funcData, forData->block, className);
     } else if (cntl.type() == typeid(std::shared_ptr<srcDispatch::WhileData>)) {
@@ -989,10 +991,12 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
             }
         }
 
-        SlicePosition whilePos(whileData->startPosition, whileData->endPosition, sctx.currentFilePath);
-
-        data.loopdata.push_back(whilePos);
-        data.whileloopdata.push_back(whilePos);
+        if (data.calculateControlEdges) {
+            SlicePosition whilePos(whileData->startPosition, whileData->endPosition, sctx.currentFilePath);
+    
+            data.loopdata.push_back(whilePos);
+            data.whileloopdata.push_back(whilePos);
+        }
 
         ProcessStmts(data, sctx, funcData, whileData->block, className);
     } else if (cntl.type() == typeid(std::shared_ptr<srcDispatch::DoData>)) {
@@ -1011,9 +1015,11 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
             }
         }
 
-        SlicePosition whilePos(doWhileData->startPosition, doWhileData->endPosition, sctx.currentFilePath);
-
-        data.dowhileloopdata.push_back(whilePos);
+        if (data.calculateControlEdges) {
+            SlicePosition whilePos(doWhileData->startPosition, doWhileData->endPosition, sctx.currentFilePath);
+    
+            data.dowhileloopdata.push_back(whilePos);
+        }
 
         ProcessStmts(data, sctx, funcData, doWhileData->block, className);
     } else {
