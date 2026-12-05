@@ -68,6 +68,11 @@ class IdleBar {
 public:
     IdleBar();
     ~IdleBar();
+
+    void AttachProgression(size_t count);
+    void IncrementProgress();
+    void DetachProgression();
+
     void Finish(std::string msg="");
     void Reset();
 private:
@@ -76,7 +81,13 @@ private:
 
     TimePoint startTime;
     TimePoint endTime;
+
+    bool progessionAttached = false;
+    size_t total;
+    size_t i;
+    
     bool actionFinished;
+    
     std::thread displayThread;
     std::streambuf* oldCoutBuf;
     std::streambuf* oldCerrBuf;

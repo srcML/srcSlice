@@ -61,6 +61,8 @@ bool SrcSliceWorker::Finished() {
 
 //=======================================================================
 
+size_t SrcSliceOperations::str2hash(std::string value) { return std::hash<std::string>{}(value); } 
+
 std::string SrcSliceOperations::GenerateArrayType(std::string& typeString, int dim) {
     for (int i = 0; i < dim;++i) {
         typeString += "[]";
@@ -104,6 +106,7 @@ bool SrcSliceOperations::isWhiteSpace(const std::string& str) {
 }
 
 // Extract the function name within either a call or a complex function name
+// strips away scoping|points-to operators|other from a name string
 std::string SrcSliceOperations::GetSimpleFunctionName(const std::string& funcName) {
     std::string simpleFunctionName = funcName;
     bool containsScope = (funcName.find_last_of("::") != std::string::npos);
@@ -187,6 +190,10 @@ std::string SrcSliceOperations::ExtractName(const std::string& elementName) {
 
 std::string SrcSliceOperations::GetTypeDetails(const DeclInfo& localVar, bool& isPointer, bool& isReference, bool& isArray) {
     std::string t;
+
+    if (!localVar->type) {
+        return "";
+    };
 
     // Extract just the Data-Type name without extra data
     for (const auto& typeEntry : localVar->type->types) {
@@ -666,20 +673,22 @@ void SrcSliceOperations::ProcessExprStmt(Blob& data, const SliceCtx& sctx, const
 void SrcSliceOperations::CreateSliceCallData(Blob& data, [[maybe_unused]] const SliceCtx& sctx, const std::string& functionName,
                                             int argIndex, int argc, SlicePosition functionPosition,
                                             SliceProfile& sliceProfile, SlicePosition invokePosition) {
-    FunctionCallData sliceCallData = FunctionCallData(
-        functionName, // function call name
-        argIndex, // arg index starting from 1 to n
-        argc, // number of arguments within the call
-        functionPosition, // function definition position
-        invokePosition // line:col scope where the function call occurs
-    );
+    CallBlob callBlob = {
+        invokePosition,
+        functionPosition,
+        functionName,
+        (unsigned int)argIndex,
+        (unsigned int)argc
+    };
+    size_t blobHash = SrcSliceOperations::str2hash(callBlob.ToString());
+    auto& calls = data.callsMap[blobHash].calls;
+    calls.clear();
+    calls.push_back(std::move(callBlob));
+
+    FunctionCallData sliceCallData = FunctionCallData(blobHash);
 
     // push the cfunc data into the argument SliceProfile
     sliceProfile.cfunctions.insert(sliceCallData);
-
-    // if we do not have a functions decl position label the profile as partial
-    // to attempt to resolve the call once more units are processed
-    sliceProfile.partial = functionPosition.GetFileName().empty();
 
     // attempt to mark the cfunc towards the currentPointerReference
 
@@ -691,7 +700,15 @@ void SrcSliceOperations::CreateSliceCallData(Blob& data, [[maybe_unused]] const 
         if (std::find(visited.begin(), visited.end(), referenceName) != visited.end()) break;
         visited.push_back(referenceName);
         
-        // hidden metadata to tell InterProcedural to not process this cfunctions element
+        /*
+            srcSlice does not track a pointer's reference, by the time Interprocedural
+            is ran srcSlice has no knowledge about what the reference is NOR what
+            line-span a particular pointer-ref had.
+
+            Pointer Analysis is extremely tricky and srcSlice is not a
+            pointer-analysis tool, thus it only supports simple limited
+            pointer analysis.
+        */
         sliceCallData.ignore = true;
         aspi->second.back().cfunctions.insert(sliceCallData);
 
@@ -737,7 +754,7 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
         if (!ifcntl) return;
 
         SlicePosition ifStmtPos(ifcntl->startPosition, ifcntl->endPosition, sctx.currentFilePath);
-        if (data.ifStmts.size() == 0 || data.ifStmts.back() != ifStmtPos) {
+        if (data.calculateControlEdges && (data.ifStmts.size() == 0 || data.ifStmts.back() != ifStmtPos)) {
             data.ifStmts.push_back(ifStmtPos);
         }
 
@@ -770,7 +787,7 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
                 }
 
                 // minimize duplicate entries
-                if (data.ifdata.size() == 0 || data.ifdata.back() != ifPos)
+                if (data.calculateControlEdges && (data.ifdata.size() == 0 || data.ifdata.back() != ifPos))
                     data.ifdata.push_back(ifPos);
 
                 ProcessStmts(data, sctx, funcData, ifData->block, className);
@@ -800,7 +817,7 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
                 }
                 
                 // track elseif block data for later usage
-                if (data.elseifdata.size() == 0 || data.elseifdata.back() != elifPos)
+                if (data.calculateControlEdges && (data.elseifdata.size() == 0 || data.elseifdata.back() != elifPos))
                     data.elseifdata.push_back(elifPos);
 
                 ProcessStmts(data, sctx, funcData, elseIfData->block, className);
@@ -811,7 +828,7 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
                 SlicePosition elsePos(elseData->startPosition, elseData->endPosition, sctx.currentFilePath);
 
                 // minimize duplicate entries
-                if (data.elsedata.size() == 0 || data.elsedata.back() != elsePos)
+                if (data.calculateControlEdges && (data.elsedata.size() == 0 || data.elsedata.back() != elsePos))
                     data.elsedata.push_back(elsePos);
 
                 ProcessStmts(data, sctx, funcData, elseData->block, className);
@@ -949,10 +966,12 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
             }
         }
 
-        SlicePosition forPos(forData->startPosition, forData->endPosition, sctx.currentFilePath);
-
-        data.loopdata.push_back(forPos);
-        data.forloopdata.push_back(forPos);
+        if (data.calculateControlEdges) {
+            SlicePosition forPos(forData->startPosition, forData->endPosition, sctx.currentFilePath);
+    
+            data.loopdata.push_back(forPos);
+            data.forloopdata.push_back(forPos);
+        }
 
         ProcessStmts(data, sctx, funcData, forData->block, className);
     } else if (cntl.type() == typeid(std::shared_ptr<srcDispatch::WhileData>)) {
@@ -972,10 +991,12 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
             }
         }
 
-        SlicePosition whilePos(whileData->startPosition, whileData->endPosition, sctx.currentFilePath);
-
-        data.loopdata.push_back(whilePos);
-        data.whileloopdata.push_back(whilePos);
+        if (data.calculateControlEdges) {
+            SlicePosition whilePos(whileData->startPosition, whileData->endPosition, sctx.currentFilePath);
+    
+            data.loopdata.push_back(whilePos);
+            data.whileloopdata.push_back(whilePos);
+        }
 
         ProcessStmts(data, sctx, funcData, whileData->block, className);
     } else if (cntl.type() == typeid(std::shared_ptr<srcDispatch::DoData>)) {
@@ -994,9 +1015,11 @@ void SrcSliceOperations::CollectConditionalData(Blob& data, const SliceCtx& sctx
             }
         }
 
-        SlicePosition whilePos(doWhileData->startPosition, doWhileData->endPosition, sctx.currentFilePath);
-
-        data.dowhileloopdata.push_back(whilePos);
+        if (data.calculateControlEdges) {
+            SlicePosition whilePos(doWhileData->startPosition, doWhileData->endPosition, sctx.currentFilePath);
+    
+            data.dowhileloopdata.push_back(whilePos);
+        }
 
         ProcessStmts(data, sctx, funcData, doWhileData->block, className);
     } else {
@@ -1352,7 +1375,7 @@ void SrcSliceOperations::ParseExpr(Blob& data, const SliceCtx& sctx, const std::
             std::shared_ptr<srcDispatch::CallData> callData = std::any_cast<std::shared_ptr<srcDispatch::CallData>>(exprElem.GetElement());
 
             if (!callData->name) {
-                std::cerr << "[-] Call Name does not exist!\n";
+                if (data.verboseMode) std::cerr << "[-] Call Name does not exist!\n";
                 continue;
             }
 

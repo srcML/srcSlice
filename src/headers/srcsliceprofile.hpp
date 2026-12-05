@@ -33,10 +33,18 @@ public:
             std::set<std::pair<SlicePosition, SlicePosition>> edges = {},
             bool containsDecl = false, bool visit = false);
 
-    SliceProfile(const SliceProfile& rhs);
+    SliceProfile(const SliceProfile&)               = default;
+    SliceProfile(SliceProfile&&)                    = default;
+    SliceProfile& operator=(const SliceProfile&)    = default;
+    SliceProfile& operator=(SliceProfile&&)         = default;
 
     bool operator==(const SliceProfile& rhs) const;
     bool operator!=(const SliceProfile& rhs) const;
+
+    // default identifier for srcSlice output
+    std::string jsonKey() const;
+    // identifier without the srcml unit hash (used in testing)
+    std::string shortKey() const;
 
     SlicePosition declPosition;
     std::string file;
@@ -73,23 +81,14 @@ public:
     std::set<std::pair<SlicePosition, SlicePosition>> controlEdges;
 
     bool visited = false;
-    bool updated = false;
-
-    // to be partial means this profile contains cfunction data
-    // that has not been fully resolved (unknown function decl)
-    bool partial = false;
     
     bool showControlEdges = false;
-    bool expandCalls = false;
 
     std::string currentPointerReference;
     bool ignorePtrRef = false;
     bool isPotentialArray = false;
 
     bool isFragment = false;
-
-    std::string jsonKey() const;
-    friend std::ostream& operator<<(std::ostream& out, SliceProfile& profile);
 };
 
 #endif

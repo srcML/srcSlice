@@ -15,6 +15,7 @@
 #include <srcsliceparse.hpp>
 #include <srcsliceworker.hpp>
 
+#include <condition_variable>
 #include <mutex>
 #include <queue>
 
@@ -59,21 +60,19 @@ typedef std::vector<srcDispatch::DeltaElement<std::shared_ptr<srcDispatch::Funct
 typedef std::vector<srcDispatch::DeltaElement<std::shared_ptr<srcDispatch::ClassData>>> Classes;
 
 inline std::atomic_bool unitsScaned{false};
-inline std::mutex dataMutex;
 
 struct CliInfo {
     std::string inputFile;
     std::string outputFile;
     int threadCount;
     bool calculateControlEdges;
-    bool expandCalls;
+    int iterations;
     bool expandAliases;
     bool verboseMode;
     bool progressMode;
 };
 struct TestArg {
     bool calculateControlEdges;
-    bool expandCalls;
     bool expandAliases;
 };
 
@@ -82,17 +81,16 @@ public:
     ~SrcSliceHandler();
 
     // Use information from cli (main.cpp)
-    SrcSliceHandler(const CliInfo& info);
+    SrcSliceHandler(const CliInfo& info, std::ostream& out);
 
     // Use string srcml buffer ctor of srcSAXController
-    SrcSliceHandler(std::string& sourceCodeStr, const TestArg& info);
+    SrcSliceHandler(std::string& sourceCodeStr, const TestArg& info, std::ostream& out);
 
     void Notify(const srcDispatch::PolicyDispatcher *policy, const srcDispatch::srcSAXEventContext &ctx) override;
 
     void NotifyWrite(const srcDispatch::PolicyDispatcher *policy [[maybe_unused]], srcDispatch::srcSAXEventContext &ctx [[maybe_unused]]) {};
 
-    std::unordered_map<std::string, std::vector<SliceProfile>>& GetProfileMap();
-
+private:
     /*
         srcSlice focuses on Forward-Slicing, therefor our Control-Flows are going to be forward-flowing
         we are not focusing on backwards-flows.
@@ -101,27 +99,32 @@ public:
     void ComputeOuterPaths(std::set<std::pair<SlicePosition,SlicePosition>>& controlEdges, std::vector<SlicePosition>& sLines);
     void ComputeExitPaths(std::set<std::pair<SlicePosition,SlicePosition>>& controlEdges, std::vector<SlicePosition>& sLines);
 
-    SliceProfileIterator ArgumentProfile(const std::string& funcName, FunctionSignatureData& funcSig, int paramIndex);
+    std::optional<std::vector<SliceProfile>::iterator> ArgumentProfile(const std::string& funcName, FunctionSignatureData& funcSig, int paramIndex);
 
     // Need to track Aliases we have already read through
     // InterProcedural from the normal call should also be reflected
     // if a profile with alias(s) is used in function calls
     void ComputeAliasInterprocedural();
     void ComputeInterprocedural();
-    // Perform a second pass over the system dictionary performing another round of ComputeInterprocedural
-    // against slices who have cfunction elements that could not resolve on the initial pass
-    void Finalize();
+    
+    void Stage2();
+    void Stage3();
 
     void mergeFragments(std::vector<SliceProfile>& profiles);
-    void ModifySlice(SliceProfile& sp);
-    void ResolveCall(SliceProfile& sp);
-    void UpdateCalls(SliceProfile& sp);
+    void UpdateCalls(std::vector<CallBlob>& calls);
+    void ResolveCalls(SliceProfile& sp);
 
     // thread target for managing SrcSliceWorker jobs
     void ManageThreads();
+    void replaceWorker(SrcSliceWorker** worker);
+    // merge the workers sub-structure into the main-structure in the handler
+    void consumeWorker(SrcSliceWorker* worker);
 
-private:
+    void WriteProfile(std::ostream& out, const SliceProfile& profile) const;
+    
+
     std::unordered_map<std::string, std::vector<SliceProfile>> profileMap;
+    std::unordered_map<size_t, ParamSlice> callsMap;
     std::unordered_set <std::string> visited_func;
 
     std::vector<SlicePosition> loopdata;
@@ -139,16 +142,30 @@ private:
     bool verboseMode = false;
     bool calculateControlEdges = false;
     bool progressMode = false;
-    bool expandCalls = false;
     bool expandAliases = false;
 
+    IdleBar* idlebar = nullptr;
+    int iterations = 1;
+
     std::mutex backlogMutex;
+    std::condition_variable backlogCv;
+
+    std::mutex mergeMutex;
+
     int threadCount;
     std::queue<SrcSliceWorker*> backlog;
 
     std::unordered_map<std::string, std::vector<std::string>> fileDependencyTable;
 
     SliceCtx sctx;
+    std::ostream* OSTREAM;
+
+    bool strip_hash;
+    std::atomic_bool interproceduralFinished{false};
+    std::atomic_bool prepend_comma{false};
+    std::mutex ioQueueMutex;
+    std::condition_variable ioCv;
+    std::queue<SliceProfile*> readySlices;
 };
 
 #endif
